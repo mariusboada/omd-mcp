@@ -1,0 +1,15 @@
+[Unit]
+Description=Servidor MCP Barcelona Dades
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=marius
+WorkingDirectory=/home/marius/omd-mcp
+EnvironmentFile=/etc/omd-mcp/env
+ExecStart=/home/marius/omd-mcp/.venv/bin/python server.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Actualitza el catàleg del Portal Barcelona Dades
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=marius
+WorkingDirectory=/home/marius/omd-mcp
+EnvironmentFile=/etc/omd-mcp/env
+ExecStart=/home/marius/omd-mcp/.venv/bin/python server.py --refresh-catalog

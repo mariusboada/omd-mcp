@@ -1,0 +1,23 @@
+# Entorn virtual i caché de Python
+.venv/
+__pycache__/
+*.pyc
+
+# Secrets i configuració local
+.env
+*.env
+/etc-omd-mcp/
+
+# Dades descarregades (el catàleg, CSV, Excel...)
+descarregues/
+descarregues_bcn/
+catalog.csv
+catalog.tmp
+statistic_*.csv
+statistic_*.xlsx
+microdata_*.csv
+
+# Editors i sistema
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,20 @@
+services:
+  omd-mcp-server:
+    build: .
+    container_name: omd-mcp-server
+    restart: unless-stopped
+    user: "1000:1000"
+    env_file: .env
+    environment:
+      MCP_HOST: "0.0.0.0"
+      MCP_PORT: "8001"
+      BCN_OUT_DIR: /data
+    volumes:
+      - ./descarregues:/data
+    networks:
+      - npm
+
+networks:
+  npm:
+    external: true
+    name: ev-charger-app_ev_network

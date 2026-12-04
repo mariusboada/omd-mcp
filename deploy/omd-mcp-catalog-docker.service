@@ -1,0 +1,9 @@
+[Unit]
+Description=Actualitza el catàleg del Portal Barcelona Dades (Docker)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=marius
+ExecStart=/usr/bin/docker exec omd-mcp-server python server.py --refresh-catalog

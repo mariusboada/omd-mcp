@@ -14,9 +14,9 @@ Es demana al portal: Inicia sessió → Dades d'usuari → Sol·licitar ClientID
 | `bcn_config` | Mostra la configuració activa (sense revelar el ClientID) |
 | `bcn_catalog_info(force_refresh)` | Estat del catàleg: antiguitat de la còpia, files, tipus i columnes. `force_refresh=true` el torna a baixar |
 | `bcn_catalog_search(query, tipus, max_results)` | Cerca al catàleg i retorna els `id` per fer servir amb les eines de descàrrega |
-| `bcn_statistic_table(id, max_rows, save)` | Taula estadística en CSV: resum i, opcionalment, fitxer complet |
-| `bcn_statistic_excel(id)` | Taula estadística en Excel, desada al disc |
-| `bcn_microdata_resource(id, idResource, language, max_rows, save)` | Recurs CSV de microdades (es desa al disc per defecte) |
+| `bcn_statistic_table(id, max_rows, save, filtres, ultim_periode, ordena, explora)` | Taula estadística en CSV: resum, filtres, últim període i ordenació (vegeu «Taules grans») |
+| `bcn_statistic_excel(id)` | Taula estadística en Excel, desada al servidor, amb URL de descàrrega temporal |
+| `bcn_microdata_resource(id, idResource, language, max_rows, save)` | Recurs CSV de microdades (es desa al servidor per defecte, amb URL de descàrrega temporal) |
 
 ## El catàleg
 
@@ -44,6 +44,82 @@ El catàleg mateix és un recurs de microdades: `BCN_CATALOG_ID` (per defecte
 `a00610b6-c9d8-4518-82b6-e9987d6c7505`) i `BCN_CATALOG_RESOURCE_ID` (a la pàgina del catàleg → menú de
 3 punts → **Data API**, camp `idResource`).
 
+## Fonts i cita de les dades
+
+Cada resposta d'una eina que consulta dades (`bcn_catalog_search`, `bcn_catalog_info`, `bcn_statistic_table`,
+`bcn_statistic_excel` i `bcn_microdata_resource`) acaba amb un bloc **«FONTS I CITA»** amb format estandarditzat,
+d'acord amb les [condicions de cita i llicència d'ús](https://portaldades.ajuntament.barcelona.cat/ca/quote-and-use-license)
+del portal. Les respostes d'error i `bcn_config` no el porten, perquè no s'ha consultat cap font.
+
+```
+────────
+FONTS I CITA (Portal Barcelona Dades)
+[1] Ajuntament de Barcelona. Oficina Municipal de Dades (OMD). «Catàleg de continguts del Portal Barcelona Dades» [microdades; id a00610b6-…]. Barcelona Dades, 2026. https://portaldades.ajuntament.barcelona.cat/ca/microdades/a00610b6-… (consultat el 2026-12-05).
+[2] Generalitat de Catalunya. Secretaria d'habitatge, a partir de les fiances … «Preu mitjà (€) del lloguer d'habitatges» [estadística; id b37xv8wcjh]. Barcelona Dades, Ajuntament de Barcelona. Oficina Municipal de Dades (OMD), 2023. https://portaldades.ajuntament.barcelona.cat/ca/estad%C3%ADstiques/b37xv8wcjh (consultat el 2026-12-05).
+Condicions d'ús i llicència: https://portaldades.ajuntament.barcelona.cat/ca/quote-and-use-license
+Reutilització: cita la font («Ajuntament de Barcelona. Oficina Municipal de Dades (OMD)» o la que consta a la fitxa) i no n'alteris el sentit. …
+```
+
+Format de cada font: `[n] Font original. «Títol» [tipus; id]. Barcelona Dades[, Ajuntament de Barcelona. OMD], any. URL (consultat el AAAA-MM-DD).`
+
+- La **font original** i l'**any** (data d'actualització) surten del catàleg. Si l'`id` no hi és, es cita amb el mínim (id i enllaç).
+- Si la font original no inclou l'Ajuntament de Barcelona, s'afegeix com a distribuïdor (Barcelona Dades), perquè el portal exigeix citar-lo.
+- Les cerques inclouen el catàleg i cada contingut trobat; les descàrregues, la taula o el recurs baixat.
+- **Enllaços a la fitxa:** estadístiques (`/ca/estadístiques/<id>`), microdades (`/ca/microdades/<id>`), datastories i documents
+  (BCNROC). Per a enquestes i mapes no es coneix cap ruta directa i l'enllaç és la portada del portal, amb l'`id` a la cita.
+- `BCN_CITATION_SOURCE` canvia la font per defecte. El servidor també envia als clients la instrucció d'incloure sempre el bloc
+  a la resposta final. Per a més seguretat, repeteix-la a les instruccions del projecte o de l'assistent (Positron inclòs).
+- Les condicions que s'han tingut en compte: citar la font i no alterar el sentit de la informació. La llicència de cada contingut
+  és a la seva fitxa (molts són CC BY 4.0); aquest servidor no la consulta contingut per contingut.
+
+## Taules grans: filtrar abans de mostrar
+
+Una taula pot tenir milers de files i el resum només en mostra 200, en l'ordre en què les serveix l'API
+(que no és cronològic). Per això `bcn_statistic_table` pot filtrar al servidor abans de mostrar:
+
+| Paràmetre | Què fa |
+|---|---|
+| `explora=true` | No mostra files: llista les columnes i els seus valors possibles (per saber què filtrar) |
+| `filtres` | `columna=valor1\|valor2;altra=valor`. No distingeix accents ni majúscules; el nom de columna pot ser parcial si és únic |
+| `ultim_periode=true` | Es queda només amb el període més recent, **després** d'aplicar els filtres |
+| `ordena` | Columna per ordenar; amb `-` al davant, de gran a petit (`-VALUE`) |
+
+Exemple (taula `5ibudgqbrb`, preu del lloguer en €/m²): districtes, valor anual, últim any, de més car a més barat:
+
+```
+bcn_statistic_table(id="5ibudgqbrb",
+                    filtres="Dim-01:TERRITORI (type)=Districte;TIME_TYPE=Any",
+                    ultim_periode=true, ordena="-VALUE")
+```
+
+Si un filtre no coincideix amb cap fila, l'error indica els valors possibles. `save=true` desa sempre el CSV
+complet, sense filtrar.
+
+## Fitxers desats: URL de descàrrega temporals
+
+Quan una eina desa un fitxer (`save=true`, Excel o microdades), el fitxer queda **al disc del servidor**
+(dins del contenidor és `/data`, que al host és `descarregues/`). Aquesta ruta no és accessible des del client:
+un client com Positron, Claude Desktop o Claude Code que provi d'obrir-la donarà «no es pot localitzar el recurs».
+
+Per això, en mode HTTP la resposta inclou una **URL de descàrrega** signada, temporal i d'un sol ús:
+
+```
+https://omd-mcp.muranera.cat/dl/statistic_5ibudgqbrb_3fa9c01e.csv?exp=<caducitat>&sig=<signatura>
+```
+
+- Es pot llegir directament des de R o Python: `read.csv(url)`, `pd.read_csv(url)`.
+- **Els fitxers són temporals i s'esborren sols.** En mode HTTP es desen a `descarregues/temporals/` amb un nom únic
+  (sufix aleatori). S'esborren **en descarregar-los** (un sol ús) o, si ningú els baixa, **quan caduquen**
+  (`MCP_DL_TTL` + 1 min): hi ha una neteja en arrencar, cada 10 minuts i cada vegada que se'n desa un de nou.
+  Amb `MCP_DL_ONCE=0` només s'esborren en caducar.
+- La signatura no es pot falsificar ni reutilitzar per a un altre fitxer. Només es serveixen fitxers `.csv` i `.xlsx`
+  de `temporals/`: el catàleg i qualsevol altra cosa de `BCN_OUT_DIR` no es poden descarregar mai.
+- No exposa el token del camí secret: la signatura es calcula amb una clau derivada dels secrets.
+- En mode `stdio` (local) no hi ha URL ni esborrat: el fitxer es desa a `BCN_OUT_DIR` amb el seu nom i hi queda,
+  perquè és el resultat que l'usuari vol conservar.
+- Si canvies `BCN_CLIENT_ID` o `MCP_PATH`, les URL anteriors deixen de valdre.
+- El catàleg (`catalog.csv`) no és un fitxer temporal i no s'esborra mai.
+
 ## Configuració (variables d'entorn)
 
 | Variable | Descripció | Per defecte |
@@ -57,6 +133,9 @@ El catàleg mateix és un recurs de microdades: `BCN_CATALOG_ID` (per defecte
 | `MCP_HOST` / `MCP_PORT` | On escolta en mode HTTP | `127.0.0.1` / `8001` |
 | `MCP_PUBLIC_HOST` | Nom públic darrere del proxy (validació de `Host`) | `omd-mcp.muranera.cat` |
 | `MCP_PATH` | Camí de l'endpoint. Per al camí secret: `/<token>/mcp` | `/mcp` |
+| `MCP_PUBLIC_URL` | URL pública base de les descàrregues | `https://<MCP_PUBLIC_HOST>` |
+| `MCP_DL_TTL` | Segons de validesa de les URL i dels fitxers temporals | `3600` |
+| `MCP_DL_ONCE` | `1` = el fitxer s'esborra en descarregar-lo; `0` = només caduca | `1` |
 
 ## Instal·lació local (sense Docker)
 
@@ -255,6 +334,8 @@ docker exec omd-mcp-server python server.py --refresh-catalog   # forçar el cat
   Per a un ús compartit o més exposat, la via correcta és OAuth.
 - `.env` i `descarregues/` són al `.gitignore`; `deploy/env.example` és només una plantilla sense secrets.
 - Per defecte el servidor valida l'encapçalament `Host` i l'`Origin` (protecció contra DNS rebinding).
+- La ruta `/dl/...` és fora del camí secret, però només respon amb una signatura vàlida i no caducada. Una URL de descàrrega
+  filtrada dona accés a un sol fitxer, un sol cop i només fins que caduca.
 
 ## Notes i límits
 
@@ -274,7 +355,7 @@ Dockerfile                Imatge (python:3.12-slim)
 docker-compose.yml        Contenidor, xarxa d'NPM i volum de descàrregues
 .dockerignore
 .env                      Secrets locals (NO és a git)
-descarregues/             Catàleg i fitxers descarregats (NO és a git)
+descarregues/             Catàleg (catalog.csv) i temporals/ amb els fitxers d'un sol ús (NO és a git)
 deploy/
   env.example             Plantilla de variables d'entorn
   omd-mcp.service         Servei systemd (alternativa sense Docker)

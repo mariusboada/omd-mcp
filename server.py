@@ -6,6 +6,8 @@ Autenticació amb l'API: capçalera  X-IBM-Client-Id: <ClientID>
 Endpoints implementats (base: https://portaldades.ajuntament.barcelona.cat/services/backend/rest):
   GET /statistic/export?id=<id>&fileformat=CSV|EXCEL
   GET /microdata/export?id=<id>&idResource=<idResource>&language=ca|es|en
+  GET /package_show?id=<id>  (API CKAN, sense autenticació)
+                             per resoldre automàticament el recurs CSV adequat
 
 Límit de l'API: 90 crides/s o 900 crides/min (si se supera, bloquegen l'usuari).
 Aquí el limitem a 600/min per marge de seguretat.
@@ -17,6 +19,7 @@ bcn_catalog_search.
 Configuració (variables d'entorn):
   BCN_CLIENT_ID            ClientID (obligatori)
   BCN_API_BASE             opcional, URL base de l'API
+  BCN_CKAN_BASE            opcional, URL base de l'API CKAN (per resoldre recursos)
   BCN_OUT_DIR              carpeta de fitxers descarregats i del catàleg (def.: ./descarregues)
   BCN_CATALOG_ID           id del catàleg (def.: a00610b6-c9d8-4518-82b6-e9987d6c7505)
   BCN_CITATION_SOURCE      font a citar (def.: Ajuntament de Barcelona. Oficina Municipal de Dades (OMD))
@@ -24,7 +27,7 @@ Configuració (variables d'entorn):
 
   MCP_TRANSPORT            stdio (per defecte) o streamable-http
   MCP_HOST / MCP_PORT      on escolta en mode HTTP (def.: 127.0.0.1 / 8001)
-  MCP_PUBLIC_HOST          nom públic darrere del proxy (def.: omd-mcp.muranera.cat)
+  MCP_PUBLIC_HOST          nom públic darrere el proxy (def.: omd-mcp.muranera.cat)
   MCP_PATH                 camí de l'endpoint (def.: /mcp). Per al camí secret: /<token>/mcp
   MCP_PUBLIC_URL           URL pública base per a les descàrregues (def.: https://<MCP_PUBLIC_HOST>)
   MCP_DL_TTL               segons de validesa de les URL i dels fitxers temporals (def.: 3600)
@@ -63,6 +66,17 @@ BASE = os.environ.get(
     "BCN_API_BASE",
     "https://portaldades.ajuntament.barcelona.cat/services/backend/rest",
 ).rstrip("/")
+# API CKAN del portal (per resoldre el recurs CSV més adequat d'un dataset de microdades).
+CKAN_BASE = os.environ.get(
+    "BCN_CKAN_BASE",
+    "https://opendata-ajuntament.barcelona.cat/data/api/3/action",
+).rstrip("/")
+# El portal bloqueja el User-Agent per defecte de httpx (python-httpx/X.Y.Z) amb un 502.
+# Cal enviar un UA identificatiu.
+USER_AGENT = os.environ.get(
+    "BCN_USER_AGENT",
+    "omd-mcp/1.0 (+https://github.com/mariusboada/omd-mcp)",
+)
 CLIENT_ID = os.environ.get("BCN_CLIENT_ID", "")
 OUT_DIR = Path(os.environ.get("BCN_OUT_DIR", "descarregues"))
 MAX_PREVIEW_ROWS = 200
@@ -143,7 +157,7 @@ def _get(endpoint: str, params: dict) -> httpx.Response | str:
             r = httpx.get(
                 f"{BASE}/{endpoint}",
                 params=params,
-                headers={"X-IBM-Client-Id": CLIENT_ID},
+                headers={"X-IBM-Client-Id": CLIENT_ID, "User-Agent": USER_AGENT},
                 timeout=60,
                 follow_redirects=True,
             )
@@ -155,6 +169,43 @@ def _get(endpoint: str, params: dict) -> httpx.Response | str:
             # Segons la doc, els errors venen com a JSON amb el detall.
             return f"Error HTTP {r.status_code}: {r.text[:500]}"
         return r
+    return last_err
+
+
+def _ckan_get(endpoint: str, params: dict) -> dict | str:
+    """GET al CKAN amb User-Agent explícit i reintents. Retorna `result` o un error."""
+    headers = {
+        # El portal bloqueja el UA per defecte de httpx (python-httpx/X.Y.Z) amb un 502.
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+    }
+    last_err = ""
+    for attempt in range(3):
+        try:
+            r = httpx.get(
+                f"{CKAN_BASE}/{endpoint}",
+                params=params,
+                headers=headers,
+                timeout=30,
+                follow_redirects=True,
+            )
+        except httpx.HTTPError as e:
+            last_err = f"Error de xarxa consultant CKAN: {e}"
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        if r.status_code in (502, 503, 504):
+            last_err = f"CKAN ha retornat {r.status_code} (temporal)."
+            time.sleep(2.0 * (attempt + 1))
+            continue
+        if r.status_code != 200:
+            return f"Error HTTP {r.status_code} consultant CKAN: {r.text[:300]}"
+        try:
+            payload = r.json()
+        except ValueError:
+            return f"Resposta no-JSON de CKAN: {r.text[:200]}"
+        if not payload.get("success"):
+            return f"CKAN ha retornat success=false: {payload.get('error')}"
+        return payload.get("result") or {}
     return last_err
 
 
@@ -523,6 +574,52 @@ def _with_sources(text: str, entries: list[dict]) -> str:
         return text
 
 
+# --- Resolució del recurs CSV més adequat (CKAN) -----------------------------
+
+def _is_csv_resource(resource: dict) -> bool:
+    """Considera CSV si `format` és CSV o si la URL acaba en .csv."""
+    if (resource.get("format") or "").strip().upper() == "CSV":
+        return True
+    url = (resource.get("url") or "").lower().split("?")[0]
+    return url.endswith(".csv")
+
+
+def _score_resource(resource: dict) -> tuple:
+    """Puntuació heurística (punts, data de modificació) per triar el millor CSV."""
+    name = (resource.get("name") or "").lower()
+    desc = (resource.get("description") or "").lower()
+    text = f"{name} {desc}"
+    pts = 0
+    if "microdades" in text or "microdata" in text:
+        pts += 5
+    if "dades" in text:
+        pts += 2
+    if any(w in text for w in ("principal", "complet", "total")):
+        pts += 2
+    if "csv" in text:
+        pts += 1
+    if resource.get("datastore_active"):
+        pts += 3
+    last_mod = resource.get("last_modified") or resource.get("metadata_modified") or ""
+    return (pts, last_mod)
+
+
+def _find_best_microdata_resource(dataset_id: str) -> tuple[dict | None, str]:
+    """Retorna (recurs, error): el recurs CSV més adequat del dataset segons CKAN."""
+    result = _ckan_get("package_show", {"id": dataset_id})
+    if isinstance(result, str):
+        return None, result
+    resources = result.get("resources") or []
+    csvs = [r for r in resources if _is_csv_resource(r)]
+    if not csvs:
+        formats = sorted({(r.get("format") or "?").upper() for r in resources})
+        return None, (
+            f"El dataset '{dataset_id}' no té cap recurs en CSV "
+            f"(formats disponibles: {', '.join(formats) or 'cap'})."
+        )
+    return max(csvs, key=_score_resource), ""
+
+
 # --- Eines MCP --------------------------------------------------------------
 
 @mcp.tool()
@@ -530,6 +627,8 @@ def bcn_config() -> dict:
     """Mostra la configuració activa (sense revelar el ClientID)."""
     return {
         "base_url": BASE,
+        "ckan_base": CKAN_BASE,
+        "user_agent": USER_AGENT,
         "client_id_set": bool(CLIENT_ID),
         "out_dir": str(OUT_DIR),
         "catalog_id": CATALOG_ID,
@@ -571,8 +670,10 @@ def bcn_catalog_search(query: str, tipus: str = "", max_results: int = 10) -> st
            llista separada per comes: estadistiques, microdades, documents, enquestes, mapes, datastories.
 
     Per a "estadistiques", l'id serveix directament a bcn_statistic_table.
-    Per a "microdades", l'id serveix a bcn_microdata_resource, que també demana idResource
-    (no és al catàleg: surt a "Data API" de la pàgina de l'indicador).
+    Per a "microdades", l'id serveix a bcn_microdata_resource. El paràmetre idResource és
+    opcional: si s'omet, es tria automàticament el recurs CSV més adequat consultant
+    l'API CKAN del portal (package_show). També es pot consultar la llista de recursos amb
+    bcn_microdata_list_resources.
 
     La resposta acaba amb un bloc «FONTS I CITA» (fonts usades, enllaços i condicions d'ús):
     inclou-lo sempre a la resposta final.
@@ -701,8 +802,37 @@ def bcn_statistic_excel(id: str) -> str:
 
 
 @mcp.tool()
+def bcn_microdata_list_resources(id: str) -> str:
+    """
+    Llista els recursos d'un dataset de microdades i indica quin es triaria automàticament.
+    Útil per inspeccionar abans de descarregar o per depurar el dataset.
+
+    id: identificador de l'indicador de microdades (el 'contingut_id' al catàleg).
+
+    La resposta acaba amb un bloc «FONTS I CITA»: inclou-lo sempre a la resposta final.
+    """
+    result = _ckan_get("package_show", {"id": id})
+    if isinstance(result, str):
+        return _with_sources(f"Error: {result}", [_source_entry(id, "microdades")])
+    resources = result.get("resources") or []
+    best, _err = _find_best_microdata_resource(id)
+    best_id = best["id"] if best else None
+    lines = [f"Dataset «{result.get('title') or id}» · {len(resources)} recursos:"]
+    for r in resources:
+        rid = r.get("id") or "?"
+        mark = "  ← triat" if rid == best_id else ""
+        csv_tag = "CSV" if _is_csv_resource(r) else (r.get("format") or "?")
+        lines.append(f"- {rid} [{csv_tag}] {r.get('name') or '(sense nom)'}{mark}")
+    return _with_sources("\n".join(lines), [_source_entry(id, "microdades")])
+
+
+@mcp.tool()
 def bcn_microdata_resource(
-    id: str, idResource: str, language: str = "ca", max_rows: int = 50, save: bool = True
+    id: str,
+    idResource: str = "",
+    language: str = "ca",
+    max_rows: int = 50,
+    save: bool = True,
 ) -> str:
     """
     Descarrega el CSV d'un recurs de MICRODADES i en mostra un resum.
@@ -712,19 +842,37 @@ def bcn_microdata_resource(
 
     id: identificador de l'indicador de microdades (el 'contingut_id' al catàleg).
     idResource: identificador del recurs (a "Data API", dins la URL).
+        OPCIONAL: si s'omet o és buit, es tria automàticament el recurs CSV més adequat
+        consultant l'API CKAN (package_show). Això evita haver de buscar-lo a mà a la
+        fitxa de l'indicador.
     language: ca | es | en.
 
     La resposta acaba amb un bloc «FONTS I CITA»: inclou-lo sempre a la resposta final.
     """
     if language not in ("ca", "es", "en"):
         return "Error: language ha de ser ca, es o en."
+
+    auto_selected = False
+    resource_info: dict = {}
+    if not idResource.strip():
+        resource_info, err = _find_best_microdata_resource(id)
+        if err:
+            return _with_sources(f"Error: {err}", [_source_entry(id, "microdades")])
+        idResource = resource_info["id"]
+        auto_selected = True
+
     r = _get("microdata/export", {"id": id, "idResource": idResource, "language": language})
     if isinstance(r, str):
         return r
     name = f"microdata_{_safe_name(id)}_{_safe_name(idResource)}.csv"
     saved = _save_output(r.content, name) if save else None
-    return _with_sources(_csv_summary(r.content, min(max_rows, MAX_PREVIEW_ROWS), saved),
-                         [_source_entry(id, "microdades")])
+    summary = _csv_summary(r.content, min(max_rows, MAX_PREVIEW_ROWS), saved)
+    if auto_selected:
+        rname = resource_info.get("name") or "(sense nom)"
+        summary = (
+            f"Recurs triat automàticament: id={idResource} · «{rname}» · format CSV\n" + summary
+        )
+    return _with_sources(summary, [_source_entry(id, "microdades")])
 
 
 # --- Descàrrega de fitxers desats (URL signades i temporals) -----------------
